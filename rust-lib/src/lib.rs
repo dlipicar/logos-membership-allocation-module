@@ -7,7 +7,7 @@ mod server;
 pub trait MembershipAllocationModule: Send + 'static {
     /// Mount the allocation protocol and serve inbound requests. Args
     /// `{config, registries?, authVerifiers?, consumedNullifiersPath?,
-    ///  maxRateLimit?, confirmBudgetSec?, advertise?, advertiseAddrs?}` → `{mounted:true,
+    ///  maxRateLimit?, confirmBudgetSec?, maxQueueDepth?, advertise?, advertiseAddrs?}` → `{mounted:true,
     ///  registries, advertised, serviceId?, serviceData?, advertisedToPeers?,
     ///  advertisePending?, advertiseError?}`.
     /// Every registration is paid by the registry module's own payer.
@@ -29,7 +29,7 @@ pub trait MembershipAllocationModule: Send + 'static {
     /// the outbound peer count then, and one placed with none is re-placed
     /// once outbound peers appear. confirmBudgetSec (default 150) is how long
     /// a submitted registration may take to show on chain before the request
-    /// is answered unconfirmed; the client waits 190 s for the whole
+    /// is answered unconfirmed; the client waits 350 s for the whole
     /// exchange, so a much larger budget outlives it.
     fn serve(&mut self, args_json: String) -> String;
     fn on_context_ready(&mut self, _ctx: &RustModuleContext) {}
@@ -76,7 +76,10 @@ impl MembershipAllocationModule for Allocator {
     }
 
     fn on_context_ready(&mut self, _ctx: &RustModuleContext) {
-        lp::init(&[lp::LIBP2P_MODULE, server::REGISTRY_MODULE]);
+        lp::init_as(
+            "membership_allocation_module",
+            &[lp::LIBP2P_MODULE, server::REGISTRY_MODULE],
+        );
     }
 }
 
