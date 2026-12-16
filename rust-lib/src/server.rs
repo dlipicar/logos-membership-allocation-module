@@ -8,7 +8,7 @@ use membership_allocation_action::{
     self as action, commitment_refusal, Grant, ACTION_KIND, AUTH_DOMAIN, CODEC, COMMITMENT_LEN,
 };
 use paymaster_service::{Configured, Denial, Engine, ExecError, ServeState, Service, Spend};
-use paymaster_wire::canonical_account;
+use paymaster_wire::{canonical_account, Certainty};
 use serde_json::{json, Value};
 
 use crate::lp;
@@ -250,13 +250,49 @@ fn refusal(reply: &Value) -> Option<&str> {
     reply.get("error").and_then(Value::as_str)
 }
 
-fn is_sequencer_send_error(why: &str) -> bool {
-    why.starts_with("send_failed: sequencer:")
+struct TypedRefusal {
+    error: String,
+    code: Option<String>,
+    certainty: Certainty,
+    retryable: bool,
 }
 
-fn is_always_ambiguous_send(reply: &Value, why: &str) -> bool {
-    reply.get("unconfirmed").and_then(Value::as_bool) == Some(true)
-        || why == "send_failed: no tx_hash in the send reply"
+fn parse_refusal(reply: &Value) -> Option<TypedRefusal> {
+    let error = refusal(reply)?.to_owned();
+    let code = reply.get("code").and_then(Value::as_str).map(str::to_owned);
+    let certainty = reply
+        .get("certainty")
+        .and_then(Value::as_str)
+        .and_then(Certainty::parse)
+        .unwrap_or_else(|| {
+            if reply.get("unconfirmed").and_then(Value::as_bool) == Some(true)
+                || error == "send_failed: no tx_hash in the send reply"
+                || error.starts_with("send_failed: sequencer:")
+            {
+                Certainty::OutcomeUnknown
+            } else {
+                Certainty::DefinitelyNotSubmitted
+            }
+        });
+    let retryable = reply
+        .get("retryable")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| {
+            certainty == Certainty::OutcomeUnknown || error.starts_with("send_failed: sequencer:")
+        });
+    Some(TypedRefusal {
+        error,
+        code,
+        certainty,
+        retryable,
+    })
+}
+
+/// True only for the legacy `wallet_core_ffi` `NETWORK_ERROR` (`rc=8`) bucket that collapses
+/// deterministic sequencer rejections with 60s HTTP timeouts (see kata 70a5).
+fn is_legacy_sequencer_network_error(r: &TypedRefusal) -> bool {
+    r.code.as_deref() == Some("sequencer_network_error")
+        || (r.code.is_none() && r.error.starts_with("send_failed: sequencer:"))
 }
 
 fn poll_timeout_ms(deadline: u64, first_poll: bool) -> i32 {
@@ -291,7 +327,7 @@ fn register(
     let idc_hex = hex::encode(id_commitment);
 
     let mut attempt = 0usize;
-    let (reply, ambiguous_refusal) = loop {
+    let (reply, ambiguous_refusal, ambiguous_retryable) = loop {
         let call_start = lp::now_s();
         let reply = lp::call_module_json_classified(
             REGISTRY_MODULE,
@@ -300,35 +336,44 @@ fn register(
             REGISTER_TIMEOUT_MS,
         )
         .map_err(|e| match e {
-            lp::CallError::Failed(m) => ExecError::NotSubmitted(m),
+            lp::CallError::Failed(m) => ExecError::transient_not_submitted(m),
             lp::CallError::Unanswered(m) => {
-                ExecError::Unconfirmed(format!("{m}; it may still land"))
+                ExecError::unconfirmed(format!("{m}; it may still land"))
             }
         })?;
         let call_elapsed = lp::now_s().saturating_sub(call_start);
 
-        let Some(why) = refusal(&reply).map(str::to_owned) else {
-            break (reply, None);
+        let Some(refused) = parse_refusal(&reply) else {
+            break (reply, None, true);
         };
-        if is_always_ambiguous_send(&reply, &why) {
-            eprintln!(
-                "allocator: register_member returned an ambiguous send error ({why}); \
-                 polling {registry} for {idc_hex} up to {confirm_budget_s}s"
-            );
-            break (reply, Some(why));
-        }
-        if !is_sequencer_send_error(&why) {
-            return Err(ExecError::NotSubmitted(format!(
-                "register_member refused: {why}"
-            )));
+        if refused.certainty == Certainty::DefinitelyNotSubmitted {
+            return Err(ExecError::NotSubmitted {
+                message: format!("register_member refused: {}", refused.error),
+                retryable: refused.retryable,
+            });
         }
 
+        // certainty == Certainty::OutcomeUnknown:
+        // Unless this is the legacy wallet_core_ffi rc=8 bucket (kata 70a5), poll on-chain
+        // immediately and never release the nullifier prematurely.
+        if !is_legacy_sequencer_network_error(&refused) {
+            eprintln!(
+                "allocator: register_member returned an unconfirmed send error ({}); \
+                 polling {registry} for {idc_hex} up to {confirm_budget_s}s",
+                refused.error
+            );
+            break (reply, Some(refused.error), refused.retryable);
+        }
+
+        // Legacy rc=8 fallback (gated on certainty == Unknown && sequencer_network_error until
+        // upstream kata 70a5 splits REJECTED vs TRANSPORT_TIMEOUT).
+        let why = refused.error;
         if call_elapsed >= SEQUENCER_AMBIGUOUS_CALL_S {
             eprintln!(
                 "allocator: register_member hit sequencer error after {call_elapsed}s ({why}); \
                  polling {registry} for {idc_hex} up to {confirm_budget_s}s"
             );
-            break (reply, Some(why));
+            break (reply, Some(why), refused.retryable);
         }
 
         let check_chain = || {
@@ -369,7 +414,7 @@ fn register(
                             "allocator: get_membership unreadable after sequencer error ({why}); \
                              polling {registry} for {idc_hex} up to {confirm_budget_s}s"
                         );
-                        break (reply, Some(why));
+                        break (reply, Some(why), refused.retryable);
                     }
                 }
             }
@@ -384,7 +429,7 @@ fn register(
                 });
             }
             if m.get("registered").and_then(Value::as_bool) == Some(false) {
-                return Err(ExecError::NotSubmitted(format!(
+                return Err(ExecError::transient_not_submitted(format!(
                     "register_member refused: {why}"
                 )));
             }
@@ -393,7 +438,7 @@ fn register(
             "allocator: could not confirm absence after sequencer error ({why}); \
              polling {registry} for {idc_hex} up to {confirm_budget_s}s"
         );
-        break (reply, Some(why));
+        break (reply, Some(why), refused.retryable);
     };
     if reply.get("already_registered").and_then(Value::as_bool) == Some(true) {
         let m = lp::call_module_json(
@@ -402,14 +447,14 @@ fn register(
             &json!([registry, idc_hex]),
             GET_MEMBERSHIP_TIMEOUT_MS,
         )
-        .map_err(ExecError::NotSubmitted)?;
+        .map_err(ExecError::transient_not_submitted)?;
         return match confirmed_leaf(&m) {
             Some(leaf_index) => Ok(Grant {
                 leaf_index,
                 tx_hash: String::new(),
                 registry: registry.to_string(),
             }),
-            None => Err(ExecError::NotSubmitted(format!(
+            None => Err(ExecError::permanent_not_submitted(format!(
                 "commitment already registered on {registry} with a membership in state {}",
                 m.get("state").and_then(Value::as_str).unwrap_or("unknown")
             ))),
@@ -445,15 +490,18 @@ fn register(
         }
         let left = deadline.saturating_sub(lp::now_s());
         if left == 0 {
-            return Err(ExecError::Unconfirmed(match &ambiguous_refusal {
-                Some(why) => format!(
-                    "register_member send unconfirmed ({why}) and not on chain within {confirm_budget_s}s; it may still land"
-                ),
-                None => format!(
-                    "registration submitted (tx {}) but not on chain within {confirm_budget_s}s; it may still land",
-                    hex::encode(&tx_hash_bytes)
-                ),
-            }));
+            return Err(ExecError::Unconfirmed {
+                message: match &ambiguous_refusal {
+                    Some(why) => format!(
+                        "register_member send unconfirmed ({why}) and not on chain within {confirm_budget_s}s; it may still land"
+                    ),
+                    None => format!(
+                        "registration submitted (tx {}) but not on chain within {confirm_budget_s}s; it may still land",
+                        hex::encode(&tx_hash_bytes)
+                    ),
+                },
+                retryable: ambiguous_retryable,
+            });
         }
         lp::sleep_s(CONFIRM_POLL_S.min(left));
     }
@@ -1336,5 +1384,102 @@ mod tests {
 
         lp::fake::clear();
         let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn typed_refusals_preserve_all_four_certainty_x_retryability_quadrants() {
+        // 1. (NotSubmitted, Permanent) -> releases nullifier, retryable = Some(false)
+        // 2. (NotSubmitted, Transient) -> releases nullifier, retryable = Some(true)
+        // 3. (OutcomeUnknown, Transient) -> polls, holds nullifier, Status::Unconfirmed, retryable = Some(true)
+        // 4. (OutcomeUnknown, Permanent) -> polls, holds nullifier, Status::Unconfirmed, retryable = Some(false)
+        let cases = [
+            (
+                "quad-ns-perm",
+                "n1",
+                json!({
+                    "error": "send_failed: would_revert: simulated",
+                    "code": "would_revert",
+                    "certainty": "not_submitted",
+                    "retryable": false,
+                }),
+                Status::NotSubmitted,
+                Some(false),
+                false,
+            ),
+            (
+                "quad-ns-trans",
+                "n2",
+                json!({
+                    "error": "send_failed: chain time unavailable",
+                    "code": "chain_time_unavailable",
+                    "certainty": "not_submitted",
+                    "retryable": true,
+                }),
+                Status::NotSubmitted,
+                Some(true),
+                false,
+            ),
+            (
+                "quad-unk-trans",
+                "n3",
+                json!({
+                    "error": "send_failed: transport_timeout",
+                    "code": "transport_timeout",
+                    "certainty": "unknown",
+                    "retryable": true,
+                    "unconfirmed": true,
+                }),
+                Status::Unconfirmed,
+                Some(true),
+                true,
+            ),
+            (
+                "quad-unk-perm",
+                "n4",
+                json!({
+                    "error": "send_failed: unknown_terminal",
+                    "code": "unknown_terminal",
+                    "certainty": "unknown",
+                    "retryable": false,
+                    "unconfirmed": true,
+                }),
+                Status::Unconfirmed,
+                Some(false),
+                true,
+            ),
+        ];
+
+        for (tag, nul_id, reg_reply, want_status, want_retryable, want_held) in cases {
+            let store = tmp(tag);
+            let e = fresh();
+            let reg_reply = reg_reply.clone();
+            let nul_id_owned = nul_id.to_owned();
+            lp::fake::install(Box::new(move |_, method, _| match method {
+                auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": nul_id_owned })),
+                "register_member" => Ok(reg_reply.clone()),
+                "get_membership" => Ok(json!({ "registered": false })),
+                "mountProtocol" => Err("refused in test".into()),
+                m => Err(format!("unscripted {m}")),
+            }));
+            let mut cfg: Value = serde_json::from_str(&vector_serve(&store)).unwrap();
+            cfg["confirmBudgetSec"] = json!(1);
+            assert_eq!(
+                serve_on(&e, &cfg.to_string()).unwrap_err(),
+                "mountProtocol: refused in test"
+            );
+
+            let resp = handle(&e, &vector_request("r1").encode(), Some("peer"));
+            assert_eq!(resp.status, want_status, "{tag}");
+            assert_eq!(resp.retryable, want_retryable, "{tag}");
+            let nul = auth_vector::namespaced_nullifier(&acct(0xd), "t", nul_id);
+            assert_eq!(
+                nullifiers::load_nullifiers(&store).unwrap().contains(&nul),
+                want_held,
+                "{tag}: nullifier retention mismatch"
+            );
+
+            lp::fake::clear();
+            let _ = std::fs::remove_file(&store);
+        }
     }
 }
