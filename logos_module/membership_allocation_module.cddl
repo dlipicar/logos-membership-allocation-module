@@ -1,0 +1,107 @@
+; -- metadata --
+_module = "membership_allocation_module"
+
+; membership_allocation_module v1: RLN membership allocation server over an
+; embedded libp2p node (logos-sdk-rust, confined async provider, placement = "process").
+;
+; Mounts `/logos/paymaster/rln-membership/1.0.0`, optionally advertises served
+; (registry, auth_type) pairs through libp2p Kademlia service discovery,
+; authenticates inbound allocation requests (built-in auth vectors or an
+; external Logos Core verifier module), enforces persistent nullifier replay
+; protection inside `<state_dir>/consumed_nullifiers.json` (mode 0600), and
+; registers memberships through `lez_rln_module` over a pinned Logos Core route.
+;
+; The module runs its own libp2p node, persisting its secp256k1 identity key at
+; `<state_dir>/node.key` (mode 0600) so `peer_id` stays identical across restarts.
+
+; -- common types --
+
+membership_allocation.failure_code =
+  "invalid_request" /
+  "not_ready" /
+  "advertise_failed" /
+  "mount_failed" /
+  "failed"
+
+membership_allocation.failure = {
+  code: membership_allocation.failure_code,
+  detail: tstr .size (1..1024),
+}
+
+membership_allocation.multiaddr = tstr .size (1..256)
+membership_allocation.peer_id_str = tstr .size (1..128)
+membership_allocation.account_ref = tstr .size (1..128)
+
+membership_allocation.registry_entry =
+  membership_allocation.account_ref / {
+    config: membership_allocation.account_ref,
+    ? max_rate_limit: uint64,
+  }
+
+; Verifier configuration for an accepted authentication_type.
+; Operators must never place secret material in `config_json`; it carries
+; public verifier configuration (allowlists, public keys, thresholds) only.
+membership_allocation.auth_verifier = {
+  auth_type: tstr .size (1..128),
+  ? module: tstr .size (1..64),
+  ? config_json: tstr .size (0..16384),
+}
+
+; -- methods --
+
+; Mount `/logos/paymaster/rln-membership/1.0.0`, configure served registries and
+; auth verifiers, and optionally advertise over libp2p service discovery.
+; Nullifier persistence is unconditionally pinned to `<state_dir>/consumed_nullifiers.json`
+; and cannot be overridden over the wire.
+membership_allocation.serve_request = {
+  config: membership_allocation.account_ref,
+  ? registries: [* membership_allocation.registry_entry],
+  ? auth_verifiers: [* membership_allocation.auth_verifier],
+  ? max_rate_limit: uint64,
+  ? confirm_budget_sec: uint64,
+  ? max_queue_depth: uint32,
+  ? advertise: bool,
+  ? advertise_addrs: [* membership_allocation.multiaddr],
+}
+
+membership_allocation.serve_response = {
+  status: "ok",
+  mounted: bool,
+  registries: [* membership_allocation.account_ref],
+  advertised: bool,
+  ? service_id: tstr .size (1..256),
+  ? service_data: tstr .size (1..4096),
+  ? advertised_to_peers: uint32,
+  ? advertise_pending: bool,
+  ? advertise_error: tstr .size (1..1024),
+} / {
+  status: "failed",
+  failure: membership_allocation.failure,
+}
+
+; Return the peer ID and bound listen multiaddrs of this module's embedded libp2p node.
+membership_allocation.peer_id_request = {}
+
+membership_allocation.peer_id_response = {
+  status: "ok",
+  peer_id: membership_allocation.peer_id_str,
+  listen_addrs: [* membership_allocation.multiaddr],
+} / {
+  status: "failed",
+  failure: membership_allocation.failure,
+}
+
+; Return the current serving and advertisement state of this allocator instance.
+membership_allocation.status_request = {}
+
+membership_allocation.status_response = {
+  status: "ok",
+  mounted: bool,
+  peer_id: membership_allocation.peer_id_str,
+  listen_addrs: [* membership_allocation.multiaddr],
+  registries: [* membership_allocation.account_ref],
+  advertised: bool,
+} / {
+  status: "failed",
+  failure: membership_allocation.failure,
+}

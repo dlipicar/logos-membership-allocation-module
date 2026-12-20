@@ -1,0 +1,23 @@
+; membership_allocation_module's configuration schema (CONFIG §2).
+; Supporting schema resolved against itself and the common schema only;
+; its root is `membership_allocation.configuration`.
+;
+; All fields are optional. Persistence directory always comes from
+; `init.state_dir` (never from configuration or environment variables).
+
+membership_allocation.configuration = {
+  ; Multiaddrs the embedded libp2p server listens on.
+  ; Default: ["/ip4/127.0.0.1/tcp/0"].
+  ? listen_addrs: [* tstr .size (1..256)],
+  ; Bootstrap peers (`/…/p2p/<peerId>` multiaddrs) to connect to for Kademlia
+  ; and service discovery. Default: [].
+  ? bootstrap_peers: [* tstr .size (1..512)],
+  ; Enable Kademlia DHT and service discovery (XPR publishing in server mode).
+  ; Default: true.
+  ? enable_discovery: bool,
+  ; Explicit external IP advertised in libp2p XPR / listen addresses
+  ; (`cfg.natExplicitIp`) when binding 0.0.0.0 behind NAT/LAN/WAN.
+  ? nat_ext_ip: tstr .size (1..64),
+  ; Module log verbosity written to standard error. Default "warn".
+  ? log_level: "error" / "warn" / "info" / "debug",
+}

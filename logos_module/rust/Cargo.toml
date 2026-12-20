@@ -1,0 +1,39 @@
+[package]
+name = "membership_allocation_module"
+version = "0.1.3"
+edition = "2021"
+
+[workspace]
+resolver = "2"
+
+[lib]
+name = "logos_membership_allocation_module"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "ma_loopback_probe"
+path = "src/bin/ma_loopback_probe.rs"
+
+# Keep this. nim-libp2p calls own_node.rs's `extern "C"` callbacks on threads of its own, where a
+# panic aborts in any case. With unwinding the SDK's entries alone would survive a panic, and the
+# module would fail in two ways. The module runs in a host process of its own (README, Limits).
+[profile.release]
+panic = "abort"
+
+[dependencies]
+base64 = "0.22"
+serde_json = "1"
+hex = "0.4"
+membership_allocation_action = { git = "https://github.com/logos-co/logos-membership-allocation-crates", rev = "ff72bebfc42d7217a8208ceb7e0d6e753dfb3e30" }
+paymaster_service = { git = "https://github.com/logos-co/logos-membership-allocation-crates", rev = "ff72bebfc42d7217a8208ceb7e0d6e753dfb3e30" }
+paymaster_lp = { git = "https://github.com/logos-co/logos-membership-allocation-crates", rev = "ff72bebfc42d7217a8208ceb7e0d6e753dfb3e30" }
+paymaster_wire = { git = "https://github.com/logos-co/logos-membership-allocation-crates", rev = "ff72bebfc42d7217a8208ceb7e0d6e753dfb3e30" }
+auth_vector = { git = "https://github.com/logos-co/logos-membership-allocation-crates", rev = "ff72bebfc42d7217a8208ceb7e0d6e753dfb3e30" }
+auth_vectors = { git = "https://github.com/logos-co/logos-membership-allocation-crates", rev = "ff72bebfc42d7217a8208ceb7e0d6e753dfb3e30", default-features = false, features = ["verify"] }
+logos-sdk = { path = "../logos-sdk-rust/crates/logos-sdk" }
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+paymaster_lp = { git = "https://github.com/logos-co/logos-membership-allocation-crates", rev = "ff72bebfc42d7217a8208ceb7e0d6e753dfb3e30", features = ["test-fake"] }

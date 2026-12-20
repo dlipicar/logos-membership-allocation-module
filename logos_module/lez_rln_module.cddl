@@ -1,0 +1,170 @@
+; -- metadata --
+_module = "lez_rln_module"
+
+; lez_rln_module v1: logos-lez-rln-module's crate (liblogos_lez_rln_module 5.1.0, unchanged)
+; as a confined kit module over lcn-rust-shim (plan §3.2, §3.4, §3.8; DECISIONS G539-G543).
+; It is the RLN registry's chain access: registry reads, the Register transaction and the
+; wallet that pays for it, against one LEZ sequencer. It links LEZ v0.3.1's `wallet_ffi`.
+; The wallet comes up in `_init` from the typed configuration
+; (lez_rln_module_configuration.cddl); there is no `start` or `stop` method.
+;
+; Methods follow the crate's contract one for one (liblogos_lez_rln_module.lidl at
+; logos-rln-modules d9f8b3d5), with the same names and arguments.
+;
+; Results (Q3 (a), the owner's answer; G540, G541): every response is
+; `{ value: <text> } / { failure: lez_rln.failure }`. `value` is the crate's own JSON text,
+; unchanged, in the dialect the `.lidl` at d9f8b3d5 documents above each method (the
+; dialect is pinned to that revision). Four conditions hold:
+; 1. every `value` has the size bound its method states, and a reply beyond it answers
+;    `too-large`;
+; 2. failures are typed, so no caller parses the text to learn of an error;
+; 3. the crate's empty reply (its error answer) is `failed`, and `register_member`'s
+;    refusal object `{"error":"<kind>: <reason>"}` is the failure code of that kind;
+; 4. a `value` is always one JSON document (an object, or an array for
+;    `get_merkle_proofs`); a reply that is not answers `failed`.
+;
+; The crate logs why it failed to standard error; `detail` carries what the reply says, if
+; anything. Every method can answer `stopping` (the instance's destroy has begun) and
+; `failed`; each lists the other codes it can give.
+;
+; Calls are one Request and its delayed final Response, under `_MODULE_async_api` (G100).
+; The crate blocks: a chain read waits up to 30 s for the wallet's bring-up, then reads the
+; sequencer; `register_member` submits a transaction and returns without waiting for it to
+; be confirmed. The module's own deadline is the crate's; a caller picks its own.
+;
+; Readiness: `wallet_status`'s `state` ("pending", "ready", "failed"). Every chain-facing
+; method answers `failed` until it is "ready".
+
+; -- common types --
+
+lez_rln.failure = {
+  code: lez_rln.failure_code,
+  ? detail: tstr .size (1..256),
+}
+
+; `invalid-commitment`, `invalid-rate-limit`, `registry-full`, `tree-full` and
+; `insufficient-balance` are `register_member`'s refusals (the crate's kinds since 5.1.0).
+lez_rln.failure_code =
+  "failed" /
+  "too-large" /
+  "stopping" /
+  "invalid-commitment" /
+  "invalid-rate-limit" /
+  "registry-full" /
+  "tree-full" /
+  "insufficient-balance"
+
+; A 32-byte account id as 64 lowercase hex characters or base58, as the crate takes it.
+lez_rln.account_ref = tstr .size (0..128)
+
+; -- registry reads --
+
+; `{"depth":N,"valid_roots":[…]}`: the tree's depth and its roots (current and history), each
+; 64 lowercase hex characters.
+lez_rln.get_valid_roots_request = {
+  rln_account_id_hex: lez_rln.account_ref,
+}
+
+lez_rln.get_valid_roots_response =
+  { value: tstr .size (1..65536) } /
+  { failure: lez_rln.failure }
+
+; `leaf_indices_json` is a JSON array of leaf indices. A JSON array of proof objects, each
+; with its `valid_roots`, from one tree snapshot; `[]` for an empty list.
+lez_rln.get_merkle_proofs_request = {
+  config_account_id: lez_rln.account_ref,
+  leaf_indices_json: tstr .size (2..65536),
+}
+
+lez_rln.get_merkle_proofs_response =
+  { value: tstr .size (1..4194304) } /
+  { failure: lez_rln.failure }
+
+; Live native balance: `{"account":hex64,"balance":"<decimal>"}`. "" for `account_id` is the
+; module's own payer. Never a zero for an unreachable sequencer: that is `failed`.
+lez_rln.get_native_balance_request = {
+  account_id: lez_rln.account_ref,
+}
+
+lez_rln.get_native_balance_response =
+  { value: tstr .size (1..4096) } /
+  { failure: lez_rln.failure }
+
+; `{"registered":false}`, or the membership and its lifecycle state from the chain's clock
+; (`"state":"active"|"grace_period"|"expired"`).
+lez_rln.get_membership_request = {
+  config_account_id: lez_rln.account_ref,
+  id_commitment_hex: tstr .size (0..128),
+}
+
+lez_rln.get_membership_response =
+  { value: tstr .size (1..4096) } /
+  { failure: lez_rln.failure }
+
+; The registry's registration bounds and price (`price_per_unit` a decimal string).
+lez_rln.get_registry_bounds_request = {
+  config_account_id: lez_rln.account_ref,
+}
+
+lez_rln.get_registry_bounds_response =
+  { value: tstr .size (1..4096) } /
+  { failure: lez_rln.failure }
+
+; -- registration --
+
+; Idempotent registration: `{"already_registered":true,"leaf_index":N}`, or the submitted
+; transaction `{"leaf_index":N,"pending":true,"tx_result":…}`, not waited for. "" for
+; `payer_account_id` is the module's own payer. Codes: the five refusals.
+; Registrations are serialized, since every one's fee is paid by the module's own payer, and
+; a call may wait up to 150 s for an earlier one (DECISIONS G652-G655).
+lez_rln.register_member_request = {
+  config_account_id: lez_rln.account_ref,
+  payer_account_id: lez_rln.account_ref,
+  id_commitment_hex: tstr .size (0..128),
+  rate_limit: int64,
+}
+
+lez_rln.register_member_response =
+  { value: tstr .size (1..16384) } /
+  { failure: lez_rln.failure }
+
+; -- the wallet and its network --
+
+; `{"detail":s,"network":s,"payer":hex64,"ready":b,"state":"pending"|"ready"|"failed"}`.
+; Never touches the chain.
+lez_rln.wallet_status_request = {}
+
+lez_rln.wallet_status_response =
+  { value: tstr .size (1..8192) } /
+  { failure: lez_rln.failure }
+
+; Binds an unconfigured wallet home to a network of the crate's table by the CAIP-2
+; reference of a `logos` registry id, or checks it against the bound one:
+; `{"accepted":b,"detail":s,"network":s,"retry":b,"source":s}`. A refusal is in the value.
+; Never touches the chain.
+lez_rln.use_network_request = {
+  reference: tstr .size (0..128),
+}
+
+lez_rln.use_network_response =
+  { value: tstr .size (1..8192) } /
+  { failure: lez_rln.failure }
+
+; The sequencer's head fee market, its `getFeeState` result passed through. Needs the
+; network, not the wallet.
+lez_rln.get_fee_state_request = {}
+
+lez_rln.get_fee_state_response =
+  { value: tstr .size (1..16384) } /
+  { failure: lez_rln.failure }
+
+; Whether a registry is usable here: `{"status":s,…}` with status "ok", "not_deployed",
+; "wrong_generation", "unexpected_layout", "network_conflict", "unreachable" or "invalid".
+; A registry that is not usable is in the value.
+lez_rln.check_registry_request = {
+  config_account_id: lez_rln.account_ref,
+}
+
+lez_rln.check_registry_response =
+  { value: tstr .size (1..8192) } /
+  { failure: lez_rln.failure }

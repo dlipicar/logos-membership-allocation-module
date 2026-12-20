@@ -1,0 +1,6 @@
+/build/
+/result
+/result-*
+/nimble.paths
+/rust/target/
+/logos-sdk-rust/

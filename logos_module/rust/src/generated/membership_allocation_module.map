@@ -1,0 +1,15 @@
+/* membership_allocation_module.map: rendered by logos-sdk-gen. Do not edit. */
+{
+  global:
+    logos_membership_allocation_module_MODULE_name;
+    logos_membership_allocation_module_MODULE_init;
+    logos_membership_allocation_module_MODULE_destroy;
+    logos_membership_allocation_module_MODULE_call_surface;
+    logos_membership_allocation_module_MODULE_free;
+    logos_membership_allocation_module_MODULE_dispatch;
+    logos_membership_allocation_module_CALL_membership_allocation_Peer_id;
+    logos_membership_allocation_module_CALL_membership_allocation_Serve;
+    logos_membership_allocation_module_CALL_membership_allocation_Status;
+    logos_membership_allocation_module_MODULE_async_api;
+  local: *;
+};
