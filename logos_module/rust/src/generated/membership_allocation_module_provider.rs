@@ -409,6 +409,7 @@ pub struct Runtime<M>(::core::marker::PhantomData<fn() -> M>);
 #[rustfmt::skip]
 impl<M: Provider> sdk__::provider::SharedRuntime for Runtime<M> {
     const DECLARES_EVENTS: bool = false;
+    const ACCEPTS_ADMISSION_REFERENCE: bool = false;
     const CONFIG_ROOTS: ::core::option::Option<sdk__::provider::ConfigurationRoots> = ::core::option::Option::Some(t__::configuration::ROOTS);
     type Instance = M;
 
@@ -569,6 +570,7 @@ pub struct ConfinedRuntime<M>(::std::rc::Rc<M>);
 #[rustfmt::skip]
 impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRuntime<M> {
     const HAS_EVENTS: bool = false;
+    const ACCEPTS_ADMISSION_REFERENCE: bool = false;
     const CONFIG_ROOTS: ::core::option::Option<sdk__::provider::ConfigurationRoots> = ::core::option::Option::Some(t__::configuration::ROOTS);
     const CONFIG_LIVE: bool = false;
 
