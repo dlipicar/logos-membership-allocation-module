@@ -100,7 +100,6 @@ let
       for f in membership_allocation_module.lcnbd \
                membership_allocation_module_types.rs \
                membership_allocation_module_provider.rs \
-               membership_allocation_module_client.rs \
                membership_allocation_module_module.rs \
                membership_allocation_module.map \
                membership_allocation_module.exports; do
