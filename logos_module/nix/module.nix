@@ -114,8 +114,7 @@ let
         lez_rln_module.cddl
       ${logosSdkGen} render \
         --out $TMPDIR/gen $TMPDIR/gen/lez_rln_module.lcnbd
-      for f in lez_rln_module.lcnbd \
-               lez_rln_module_types.rs \
+      for f in lez_rln_module_types.rs \
                lez_rln_module_client.rs; do
         if ! cmp -s "$TMPDIR/gen/$f" "${genDir}/$f"; then
           echo "rust/src/generated/$f is out of date: regenerate with lcn-common + logos-sdk-gen" >&2

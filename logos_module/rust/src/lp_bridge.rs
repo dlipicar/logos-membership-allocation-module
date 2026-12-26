@@ -1,7 +1,7 @@
 //! Bridges `paymaster_lp`'s `extern "C"` `lp_*` hooks to:
 //! 1. Embedded `own_node` for `"libp2p_module"` (zero external `libp2p_module` dependency);
-//! 2. Pinned `lez_rln_module` typed client (`logos-sdk-gen` bindings + contract root extracted
-//!    directly from the mirrored `lez_rln_module.cddl` / `.lcnbd`) for `"rln_lez_module"` and
+//! 2. Pinned `lez_rln_module` typed client (`logos-sdk-gen` bindings, contract root and
+//!    schema, all from the mirrored `lez_rln_module.cddl`) for `"rln_lez_module"` and
 //!    `"lez_rln_module"` (`MA-C1`);
 //! 3. Dynamic Logos Core `RouteSet` discovery for optional external `auth_verifiers[].module`
 //!    providers, rejecting reserved module names (`MA-C4`).
@@ -38,7 +38,7 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 #[cfg(not(test))]
 use std::time::Duration;
@@ -46,10 +46,6 @@ use std::time::Duration;
 const LP_OK: c_int = 0;
 const LP_ERR: c_int = -1;
 const LEZ_RLN_ROUTE_KEY: &str = "__pinned_lez_rln_module__";
-
-/// Compiled description emitted from the mirrored `lez_rln_module.cddl` by `lcn-common describe`.
-/// Used to extract `schema_root` and `schema_cbor` without hand-typed root constants.
-static LEZ_RLN_LCNBD: &[u8] = include_bytes!("generated/lez_rln_module.lcnbd");
 
 pub const RESERVED_VERIFIER_MODULES: &[&str] = &[
     "lez_rln_module",
@@ -69,45 +65,6 @@ pub fn is_reserved_verifier_module(module: &str) -> bool {
 
 fn is_registry_target(target: &str) -> bool {
     target == "rln_lez_module" || target == "lez_rln_module"
-}
-
-pub struct PinnedContract {
-    pub schema_root: [u8; 32],
-    pub schema_cbor: Vec<u8>,
-}
-
-/// Extract the pinned `lez_rln_module` contract root and materialize-ready schema CBOR directly
-/// from the mirrored `lez_rln_module.lcnbd` description.
-pub fn lez_rln_pinned_contract() -> Result<&'static PinnedContract, String> {
-    static PINNED: OnceLock<Result<PinnedContract, String>> = OnceLock::new();
-    PINNED
-        .get_or_init(|| {
-            let desc = cbor::decode(LEZ_RLN_LCNBD, &DecodeOptions::PAYLOAD)
-                .map_err(|_| "lez_rln_module.lcnbd is not valid CBOR".to_owned())?;
-            let surface_bytes = desc
-                .get("binding")
-                .and_then(|b| b.get("call_surface"))
-                .and_then(cbor::Value::as_bytes)
-                .ok_or_else(|| "lez_rln_module.lcnbd missing binding.call_surface".to_owned())?;
-            let surface = cbor::decode(surface_bytes, &DecodeOptions::PAYLOAD)
-                .map_err(|_| "lez_rln_module call_surface is not valid CBOR".to_owned())?;
-            let root_bytes = surface
-                .get("primary")
-                .and_then(|p| p.get("commitment"))
-                .and_then(|c| c.get("schema_root"))
-                .and_then(cbor::Value::as_bytes)
-                .ok_or_else(|| "lez_rln_module call_surface missing schema_root".to_owned())?;
-            let schema_root = <[u8; 32]>::try_from(root_bytes)
-                .map_err(|_| "lez_rln_module schema_root is not 32 bytes".to_owned())?;
-            let schema_cbor = schema_cbor_from_surface(surface_bytes)
-                .map_err(|f| format!("lez_rln_module schema_cbor: {}", failure_msg(&f)))?;
-            Ok(PinnedContract {
-                schema_root,
-                schema_cbor,
-            })
-        })
-        .as_ref()
-        .map_err(Clone::clone)
 }
 
 type LpResultCb = extern "C" fn(ok: c_int, json: *const c_char, user_data: *mut c_void);
@@ -522,12 +479,11 @@ async fn ensure_lez_rln_route(dispatcher: &Arc<RouteDispatcher>) -> Result<Route
     {
         return Ok(existing);
     }
-    let pinned = lez_rln_pinned_contract().map_err(Failure::module)?;
     let key = NEXT_REQ_KEY.fetch_add(1, Ordering::Relaxed);
     let est_req = EstablishRouteRequest {
         request_key: BoundedText::<1, 128>::new(format!("ma-lez-rln-{key}")).expect("short key"),
         contract: SchemaCommitment {
-            schema_root: pinned.schema_root,
+            schema_root: lez_rln_module_client::CONTRACT_ROOT,
         },
         cardinality: ProviderRequirementCardinality::Single,
         provider: None,
@@ -548,8 +504,8 @@ async fn ensure_lez_rln_route(dispatcher: &Arc<RouteDispatcher>) -> Result<Route
     let weak_disp = Arc::downgrade(dispatcher);
     let route = dispatcher.route_set.materialize(
         route_rec.route.0.as_str(),
-        pinned.schema_root,
-        &pinned.schema_cbor,
+        lez_rln_module_client::CONTRACT_ROOT,
+        lez_rln_module_client::SCHEMA_RESPONSE,
         Some(Box::new(move |_| {
             if let Some(d) = weak_disp.upgrade() {
                 if let Some(old) = d
@@ -1076,12 +1032,10 @@ mod tests {
 
     #[test]
     fn pinned_lez_rln_contract_root_matches_frozen_root() {
-        let pinned = lez_rln_pinned_contract().unwrap();
         assert_eq!(
-            hex::encode(pinned.schema_root),
+            hex::encode(lez_rln_module_client::CONTRACT_ROOT),
             "06b28059383fcdde7c2984b945eb73f7639e7e2efe6f7f7055f6ce0fe973b86c"
         );
-        assert!(!pinned.schema_cbor.is_empty());
     }
 
     #[test]
