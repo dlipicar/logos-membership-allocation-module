@@ -39,7 +39,7 @@ let
 
   logosModuleHostPkg = nimDerivation {
     pname = "logos-module-host";
-    version = "0.3.0";
+    version = logosSdkCommon.lib.versionOf "${logosCore}/logos_core.nimble";
     src = libSrc;
     inherit sourceRoot;
     buildPhase = ''
